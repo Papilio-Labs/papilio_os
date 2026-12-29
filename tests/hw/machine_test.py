@@ -53,13 +53,32 @@ def check(name, cond, detail=""):
         fails += 1
 
 drain(0.5)
-r, _ = send({"op": "hello"})
+# The board may still be starting after the port opened: retry hello for a few seconds
+r = None
+for _ in range(6):
+    r, _ = send({"op": "hello"}, wait=1)
+    if r:
+        break
 check("hello", r and r["ok"] and r["protocol"] == 1 and r["os"].startswith("0.4"), r)
 r, _ = send({"op": "hello", "id": 7})
 check("reply carries the request id", r and r["id"] == 7, r)
 
-r, _ = send({"op": "list"})
-cmds = {(c["module"], c["command"]): c for c in r["commands"]} if r else {}
+def list_all():
+    out, frm, pages = [], 0, 0
+    while True:
+        r, _ = send({"op": "list", "from": frm})
+        if not r or not r.get("ok"):
+            return None, pages
+        out += r["commands"]
+        pages += 1
+        if "next" not in r:
+            return out, pages
+        frm = r["next"]
+
+allc, pages = list_all()
+r = allc
+check("list is paged (more than one page)", pages > 1, pages)
+cmds = {(c["module"], c["command"]): c for c in allc} if allc else {}
 check("list has demo count with an int arg", ("demo", "count") in cmds and cmds[("demo", "count")]["args"][0]["type"] == "int", r)
 check("list has demo show read-only", cmds.get(("demo", "show"), {}).get("readOnly") is True, r)
 check("list omits the hidden tutorial", ("demo", "tutorial") not in cmds, sorted(cmds))
