@@ -10,7 +10,7 @@
 - Command aliases (shortcuts)
 - Auto-registration pattern for library plugins
 
-**Key Design**: Zero overhead when disabled. All code conditionally compiled via `#ifdef ENABLE_PAPILIO_OS`.
+**Key Design**: Zero overhead when disabled. All code conditionally compiled via `#ifdef ENABLE_PAPILIO_OS`. `ENABLE_PAPILIO_OS` must be a **build flag** (`-DENABLE_PAPILIO_OS` in `build_flags`); a `#define` in the sketch gives link errors.
 
 ## When to Use This Library
 
@@ -333,6 +333,8 @@ Study these for patterns:
 1. ❌ Calling `Serial.read()` elsewhere in code (conflicts with handle())
 2. ❌ Using `delay()` in main loop (blocks ESC detection)
 3. ❌ Forgetting `#ifdef ENABLE_PAPILIO_OS` guards
+3a. ❌ Using `#define ENABLE_PAPILIO_OS` in the sketch instead of `-DENABLE_PAPILIO_OS` in `build_flags`
+3b. ❌ Blocking tutorials (`while (!Serial.available())`); use `PapilioOS.startTutorial()`
 4. ❌ Missing color reset `\033[0m` (bleeds color to next output)
 5. ❌ Storing `argc`/`argv` pointers (they're temporary)
 6. ❌ Not checking `_instance` null in static handlers
@@ -356,3 +358,13 @@ Study these for patterns:
 ---
 
 **For more information**: See [README.md](README.md) for user documentation.
+
+## Plugin rules added in 0.3.0
+
+- Global plugin objects are safe: the command table is static and zero-initialised.
+- One loop call: `PapilioOS.handle()` (`process()` and `update()` are aliases).
+- Print through `PapilioOS.out()`, not `Serial`, so `execute()` can capture the output.
+- Tutorials: `PapilioOS.startTutorial(title, steps, count, outro)` from the `tutorial` handler; never wait for input in a handler.
+- Register with specs where it helps: `registerCommand(module, cmd, handler, help, args, argCount, readOnly)`.
+  Mark commands `readOnly` only if they never write hardware or change state.
+- AI control: `PapilioOS.execute(line, output, readOnlyOnly)` and `PapilioOS.describeJson(Serial)`.

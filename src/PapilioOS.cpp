@@ -4,6 +4,13 @@
 
 #include <stdarg.h>
 
+// Command table: static storage, zero-initialised before any constructor runs,
+// so plugin objects constructed before PapilioOS (global init order is
+// unspecified across files) can still register safely.
+PapilioCommand PapilioOSClass::_commands[PAPILIO_OS_MAX_COMMANDS];
+int PapilioOSClass::_commandCount = 0;
+Print* PapilioOSClass::_out = nullptr;
+
 // Global instance
 PapilioOSClass PapilioOS;
 
@@ -14,7 +21,6 @@ PapilioOSClass::PapilioOSClass()
     , _prompt("[papilio] ")
     , _keywordIndex(0)
     , _cmdIndex(0)
-    , _commandCount(0)
 #if PAPILIO_OS_ENABLE_HISTORY
     , _historyCount(0)
     , _historyIndex(-1)
@@ -34,7 +40,7 @@ PapilioOSClass::PapilioOSClass()
     , _escIndex(0) {
     memset(_keywordBuffer, 0, sizeof(_keywordBuffer));
     memset(_cmdBuffer, 0, sizeof(_cmdBuffer));
-    memset(_commands, 0, sizeof(_commands));
+    memset(&_tutorial, 0, sizeof(_tutorial));
     memset(_escBuffer, 0, sizeof(_escBuffer));
     
 #if PAPILIO_OS_ENABLE_HISTORY
@@ -75,15 +81,15 @@ bool PapilioOSClass::begin(const char* keyword) {
     
 #if PAPILIO_OS_ENABLE_STARTUP_PAUSE
     // Show startup prompt with pause
-    Serial.println("\n========================================");
-    Serial.println("   Papilio OS v0.1.0");
-    Serial.println("========================================");
+    out().println("\n========================================");
+    out().println("   Papilio OS v0.1.0");
+    out().println("========================================");
 #if PAPILIO_OS_ENABLE_ESC_TOGGLE
-    Serial.println("Press ESC to enter CLI (3 seconds)...");
+    out().println("Press ESC to enter CLI (3 seconds)...");
 #else
-    Serial.println("Type 'papilio' to enter CLI (3 seconds)...");
+    out().println("Type 'papilio' to enter CLI (3 seconds)...");
 #endif
-    Serial.println();
+    out().println();
     
     unsigned long startTime = millis();
     while (millis() - startTime < PAPILIO_OS_STARTUP_PAUSE_MS) {
@@ -105,7 +111,7 @@ bool PapilioOSClass::begin(const char* keyword) {
         }
         delay(10);  // Small delay to prevent tight loop
     }
-    Serial.println("Continuing without CLI...\n");
+    out().println("Continuing without CLI...\n");
 #endif
     
     return true;
@@ -122,11 +128,11 @@ void PapilioOSClass::handle() {
         if (c == 0x1B) {  // ESC key
             _inCLIMode = !_inCLIMode;
             if (_inCLIMode) {
-                Serial.println();
+                out().println();
                 printWelcome();
             } else {
-                Serial.println("\n[Exited CLI mode]");
-                Serial.println("Press ESC to re-enter CLI\n");
+                out().println("\n[Exited CLI mode]");
+                out().println("Press ESC to re-enter CLI\n");
             }
             continue;
         }
@@ -146,10 +152,16 @@ bool PapilioOSClass::isInCLIMode() const {
 
 bool PapilioOSClass::registerCommand(const char* module, const char* command,
                                       PapilioCommandHandler handler, const char* help) {
-    if (_commandCount >= PAPILIO_OS_MAX_COMMANDS) {
+    return registerCommand(module, command, handler, help, nullptr, 0, false);
+}
+
+bool PapilioOSClass::registerCommand(const char* module, const char* command,
+                                      PapilioCommandHandler handler, const char* help,
+                                      const PapilioArgSpec* args, uint8_t argCount, bool readOnly) {
+    if (!module || !command) {
         return false;
     }
-    
+
     // Check for duplicate
     for (int i = 0; i < _commandCount; i++) {
         if (strcmp(_commands[i].module, module) == 0 &&
@@ -157,22 +169,32 @@ bool PapilioOSClass::registerCommand(const char* module, const char* command,
             // Update existing
             _commands[i].handler = handler;
             _commands[i].help = help;
+            _commands[i].args = args;
+            _commands[i].argCount = argCount;
+            _commands[i].readOnly = readOnly;
             return true;
         }
     }
-    
+
+    if (_commandCount >= PAPILIO_OS_MAX_COMMANDS) {
+        return false;
+    }
+
     _commands[_commandCount].module = module;
     _commands[_commandCount].command = command;
     _commands[_commandCount].handler = handler;
     _commands[_commandCount].help = help;
+    _commands[_commandCount].args = args;
+    _commands[_commandCount].argCount = argCount;
+    _commands[_commandCount].readOnly = readOnly;
     _commandCount++;
-    
+
     return true;
 }
 
 void PapilioOSClass::printIfNotCLI(const char* text) {
     if (!_inCLIMode) {
-        Serial.print(text);
+        out().print(text);
     }
 }
 
@@ -183,7 +205,7 @@ void PapilioOSClass::printfIfNotCLI(const char* format, ...) {
         va_start(args, format);
         vsnprintf(buffer, sizeof(buffer), format, args);
         va_end(args);
-        Serial.print(buffer);
+        out().print(buffer);
     }
 }
 
@@ -198,7 +220,7 @@ void PapilioOSClass::setPrompt(const char* prompt) {
 void PapilioOSClass::exitCLI() {
     _inCLIMode = false;
     _cmdIndex = 0;
-    Serial.println("\nExited Papilio OS. Type 'papilio' to return.\n");
+    out().println("\nExited Papilio OS. Type 'papilio' to return.\n");
 }
 
 int PapilioOSClass::getCommandCount() const {
@@ -206,7 +228,7 @@ int PapilioOSClass::getCommandCount() const {
 }
 
 void PapilioOSClass::listModules() {
-    Serial.println("\nRegistered modules:");
+    out().println("\nRegistered modules:");
     
     // Find unique modules
     const char* seen[PAPILIO_OS_MAX_COMMANDS];
@@ -226,35 +248,35 @@ void PapilioOSClass::listModules() {
         }
         
         if (!found) {
-            Serial.printf("  %s\n", mod);
+            out().printf("  %s\n", mod);
             seen[seenCount++] = mod;
         }
     }
     
     if (seenCount == 0) {
-        Serial.println("  (no modules registered)");
+        out().println("  (no modules registered)");
     }
     
-    Serial.println("\nType '<module> help' for module-specific commands.");
+    out().println("\nType '<module> help' for module-specific commands.");
 }
 
 void PapilioOSClass::listModuleCommands(const char* module) {
-    Serial.printf("\nCommands for '%s':\n", module);
+    out().printf("\nCommands for '%s':\n", module);
     
     bool found = false;
     for (int i = 0; i < _commandCount; i++) {
         if (strcmp(_commands[i].module, module) == 0) {
-            Serial.printf("  %s %s", module, _commands[i].command);
+            out().printf("  %s %s", module, _commands[i].command);
             if (_commands[i].help) {
-                Serial.printf(" - %s", _commands[i].help);
+                out().printf(" - %s", _commands[i].help);
             }
-            Serial.println();
+            out().println();
             found = true;
         }
     }
     
     if (!found) {
-        Serial.println("  (no commands found)");
+        out().println("  (no commands found)");
     }
 }
 
@@ -317,12 +339,12 @@ void PapilioOSClass::processCommandChar(char c) {
     
     if (c == '\n') {
         // Command complete
-        Serial.println(); // Echo newline
+        out().println(); // Echo newline
         _cmdBuffer[_cmdIndex] = '\0';
         
-        if (_cmdIndex > 0) {
+        if (_cmdIndex > 0 || _tutorial.active) {
 #if PAPILIO_OS_ENABLE_HISTORY
-            addToHistory(_cmdBuffer);  // Save to history
+            if (_cmdIndex > 0) addToHistory(_cmdBuffer);  // Save to history
             _historyIndex = -1;  // Reset history navigation
 #endif
             executeCommand();
@@ -330,28 +352,32 @@ void PapilioOSClass::processCommandChar(char c) {
         
         _cmdIndex = 0;
         
-        if (_inCLIMode) {
+        if (_inCLIMode && !_tutorial.active) {
 #if PAPILIO_OS_ENABLE_COLORS
-            Serial.printf("%s%s%s", color(PAPILIO_COLOR_PROMPT), _prompt, color(PAPILIO_COLOR_RESET));
+            out().printf("%s%s%s", color(PAPILIO_COLOR_PROMPT), _prompt, color(PAPILIO_COLOR_RESET));
 #else
-            Serial.print(_prompt);
+            out().print(_prompt);
 #endif
         }
     } else if (c == 127 || c == 8) {
         // Backspace/Delete
         if (_cmdIndex > 0) {
             _cmdIndex--;
-            Serial.print("\b \b"); // Erase character
+            out().print("\b \b"); // Erase character
         }
     } else if (c >= 32 && _cmdIndex < PAPILIO_OS_MAX_CMD_LENGTH - 1) {
         // Printable character
         _cmdBuffer[_cmdIndex++] = c;
-        Serial.print(c); // Echo
+        out().print(c); // Echo
     }
 }
 
 void PapilioOSClass::executeCommand() {
-#ifdef PAPILIO_OS_ENABLE_ALIASES
+    if (_tutorial.active && !_tutorial.dispatching) {
+        tutorialLine(_cmdBuffer);
+        return;
+    }
+#if PAPILIO_OS_ENABLE_ALIASES
     // Expand alias before processing
     const char* expanded = expandAlias(_cmdBuffer);
     if (expanded != _cmdBuffer) {
@@ -399,11 +425,11 @@ void PapilioOSClass::executeCommand() {
                 listModuleCommands(module);
             } else {
 #if PAPILIO_OS_ENABLE_COLORS
-                Serial.printf("%sUnknown module: %s%s\n", color(PAPILIO_COLOR_ERROR), module, color(PAPILIO_COLOR_RESET));
+                out().printf("%sUnknown module: %s%s\n", color(PAPILIO_COLOR_ERROR), module, color(PAPILIO_COLOR_RESET));
 #else
-                Serial.printf("Unknown module: %s\n", module);
+                out().printf("Unknown module: %s\n", module);
 #endif
-                Serial.println("Type 'modules' to see available modules, or 'help' for general help.");
+                out().println("Type 'modules' to see available modules, or 'help' for general help.");
             }
             return;
         }
@@ -420,63 +446,63 @@ void PapilioOSClass::executeCommand() {
         
         // Command not found
 #if PAPILIO_OS_ENABLE_COLORS
-        Serial.printf("%sUnknown command: %s %s%s\n", color(PAPILIO_COLOR_ERROR), module, command, color(PAPILIO_COLOR_RESET));
+        out().printf("%sUnknown command: %s %s%s\n", color(PAPILIO_COLOR_ERROR), module, command, color(PAPILIO_COLOR_RESET));
 #else
-        Serial.printf("Unknown command: %s %s\n", module, command);
+        out().printf("Unknown command: %s %s\n", module, command);
 #endif
-        Serial.printf("Type '%s help' for available commands.\n", module);
+        out().printf("Type '%s help' for available commands.\n", module);
     }
 }
 
 void PapilioOSClass::printWelcome() {
-    Serial.println("\n========================================");
+    out().println("\n========================================");
 #if PAPILIO_OS_ENABLE_COLORS
-    Serial.printf("%s   Papilio OS v0.1.0%s\n", color(PAPILIO_COLOR_PROMPT), color(PAPILIO_COLOR_RESET));
+    out().printf("%s   Papilio OS v0.1.0%s\n", color(PAPILIO_COLOR_PROMPT), color(PAPILIO_COLOR_RESET));
 #else
-    Serial.println("   Papilio OS v0.1.0");
+    out().println("   Papilio OS v0.1.0");
 #endif
-    Serial.println("========================================");
-    Serial.println("Type 'help' for available commands");
-    Serial.println("Type 'modules' to see registered modules");
-    Serial.println("Type 'exit' to leave CLI mode\n");
+    out().println("========================================");
+    out().println("Type 'help' for available commands");
+    out().println("Type 'modules' to see registered modules");
+    out().println("Type 'exit' to leave CLI mode\n");
 #if PAPILIO_OS_ENABLE_COLORS
-    Serial.printf("%s%s%s", color(PAPILIO_COLOR_PROMPT), _prompt, color(PAPILIO_COLOR_RESET));
+    out().printf("%s%s%s", color(PAPILIO_COLOR_PROMPT), _prompt, color(PAPILIO_COLOR_RESET));
 #else
-    Serial.print(_prompt);
+    out().print(_prompt);
 #endif
 }
 
 void PapilioOSClass::printHelp() {
 #if PAPILIO_OS_ENABLE_COLORS
-    Serial.printf("\n%sPapilio OS - Interactive CLI Framework%s\n\n", color(PAPILIO_COLOR_PROMPT), color(PAPILIO_COLOR_RESET));
-    Serial.printf("%sBuilt-in commands:%s\n", color(PAPILIO_COLOR_MODULE), color(PAPILIO_COLOR_RESET));
-    Serial.printf("  %shelp%s              - Show this help message\n", color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET));
-    Serial.printf("  %smodules%s           - List all registered modules\n", color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET));
-    Serial.printf("  %sexit%s / %squit%s       - Exit Papilio OS CLI\n", color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET), color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET));
+    out().printf("\n%sPapilio OS - Interactive CLI Framework%s\n\n", color(PAPILIO_COLOR_PROMPT), color(PAPILIO_COLOR_RESET));
+    out().printf("%sBuilt-in commands:%s\n", color(PAPILIO_COLOR_MODULE), color(PAPILIO_COLOR_RESET));
+    out().printf("  %shelp%s              - Show this help message\n", color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET));
+    out().printf("  %smodules%s           - List all registered modules\n", color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET));
+    out().printf("  %sexit%s / %squit%s       - Exit Papilio OS CLI\n", color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET), color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET));
 #else
-    Serial.println("\nPapilio OS - Interactive CLI Framework\n");
-    Serial.println("Built-in commands:");
-    Serial.println("  help              - Show this help message");
-    Serial.println("  modules           - List all registered modules");
-    Serial.println("  exit / quit       - Exit Papilio OS CLI");
+    out().println("\nPapilio OS - Interactive CLI Framework\n");
+    out().println("Built-in commands:");
+    out().println("  help              - Show this help message");
+    out().println("  modules           - List all registered modules");
+    out().println("  exit / quit       - Exit Papilio OS CLI");
 #endif
 #ifdef PAPILIO_OS_ENABLE_ALIASES
 #if PAPILIO_OS_ENABLE_COLORS
-    Serial.printf("  %salias%s             - Define or list command aliases\n", color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET));
-    Serial.printf("  %sunalias%s           - Remove a command alias\n", color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET));
+    out().printf("  %salias%s             - Define or list command aliases\n", color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET));
+    out().printf("  %sunalias%s           - Remove a command alias\n", color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET));
 #else
-    Serial.println("  alias             - Define or list command aliases");
-    Serial.println("  unalias           - Remove a command alias");
+    out().println("  alias             - Define or list command aliases");
+    out().println("  unalias           - Remove a command alias");
 #endif
 #endif
 #ifdef PAPILIO_OS_ENABLE_COLORS
 #if PAPILIO_OS_ENABLE_COLORS
-    Serial.printf("  %scolor%s             - Toggle ANSI color output\n", color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET));
+    out().printf("  %scolor%s             - Toggle ANSI color output\n", color(PAPILIO_COLOR_COMMAND), color(PAPILIO_COLOR_RESET));
 #else
-    Serial.println("  color             - Toggle ANSI color output");
+    out().println("  color             - Toggle ANSI color output");
 #endif
 #endif
-    Serial.println();
+    out().println();
     
     // List modules with their commands
     const char* seen[PAPILIO_OS_MAX_COMMANDS];
@@ -497,34 +523,34 @@ void PapilioOSClass::printHelp() {
         if (!found) {
             seen[seenCount++] = mod;
 #if PAPILIO_OS_ENABLE_COLORS
-            Serial.printf("%s%s%s commands:\n", color(PAPILIO_COLOR_MODULE), mod, color(PAPILIO_COLOR_RESET));
+            out().printf("%s%s%s commands:\n", color(PAPILIO_COLOR_MODULE), mod, color(PAPILIO_COLOR_RESET));
 #else
-            Serial.printf("%s commands:\n", mod);
+            out().printf("%s commands:\n", mod);
 #endif
             
             // Print all commands for this module
             for (int k = 0; k < _commandCount; k++) {
                 if (strcmp(_commands[k].module, mod) == 0) {
 #if PAPILIO_OS_ENABLE_COLORS
-                    Serial.printf("  %s%s %s%s", color(PAPILIO_COLOR_MODULE), mod, _commands[k].command, color(PAPILIO_COLOR_RESET));
+                    out().printf("  %s%s %s%s", color(PAPILIO_COLOR_MODULE), mod, _commands[k].command, color(PAPILIO_COLOR_RESET));
 #else
-                    Serial.printf("  %s %s", mod, _commands[k].command);
+                    out().printf("  %s %s", mod, _commands[k].command);
 #endif
                     if (_commands[k].help) {
-                        Serial.printf(" - %s", _commands[k].help);
+                        out().printf(" - %s", _commands[k].help);
                     }
-                    Serial.println();
+                    out().println();
                 }
             }
-            Serial.println();
+            out().println();
         }
     }
     
     if (seenCount == 0) {
 #if PAPILIO_OS_ENABLE_COLORS
-        Serial.printf("%sNo modules registered. Include a Papilio library with OS support.%s\n", color(PAPILIO_COLOR_ERROR), color(PAPILIO_COLOR_RESET));
+        out().printf("%sNo modules registered. Include a Papilio library with OS support.%s\n", color(PAPILIO_COLOR_ERROR), color(PAPILIO_COLOR_RESET));
 #else
-        Serial.println("No modules registered. Include a Papilio library with OS support.");
+        out().println("No modules registered. Include a Papilio library with OS support.");
 #endif
     }
 }
@@ -564,7 +590,7 @@ void PapilioOSClass::handleAlias(int argc, char** argv) {
     }
     
     if (argc < 3) {
-        Serial.println("Usage: alias <name> <expansion>");
+        out().println("Usage: alias <name> <expansion>");
         return;
     }
     
@@ -577,22 +603,22 @@ void PapilioOSClass::handleAlias(int argc, char** argv) {
     }
     
     if (PapilioOS.defineAlias(argv[1], expansion)) {
-        Serial.printf("Alias '%s' defined\n", argv[1]);
+        out().printf("Alias '%s' defined\n", argv[1]);
     } else {
-        Serial.println("Error: Could not create alias");
+        out().println("Error: Could not create alias");
     }
 }
 
 void PapilioOSClass::handleUnalias(int argc, char** argv) {
     if (argc < 2) {
-        Serial.println("Usage: unalias <name>");
+        out().println("Usage: unalias <name>");
         return;
     }
     
     if (PapilioOS.removeAlias(argv[1])) {
-        Serial.printf("Alias '%s' removed\n", argv[1]);
+        out().printf("Alias '%s' removed\n", argv[1]);
     } else {
-        Serial.printf("Error: Alias '%s' not found\n", argv[1]);
+        out().printf("Error: Alias '%s' not found\n", argv[1]);
     }
 }
 #endif
@@ -600,19 +626,19 @@ void PapilioOSClass::handleUnalias(int argc, char** argv) {
 #if PAPILIO_OS_ENABLE_COLORS
 void PapilioOSClass::handleColor(int argc, char** argv) {
     if (argc < 2) {
-        Serial.printf("Colors: %s\n", PapilioOS._colorsEnabled ? "enabled" : "disabled");
-        Serial.println("Usage: color [on|off]");
+        out().printf("Colors: %s\n", PapilioOS._colorsEnabled ? "enabled" : "disabled");
+        out().println("Usage: color [on|off]");
         return;
     }
     
     if (strcasecmp(argv[1], "on") == 0) {
         PapilioOS._colorsEnabled = true;
-        Serial.println("Colors enabled");
+        out().println("Colors enabled");
     } else if (strcasecmp(argv[1], "off") == 0) {
         PapilioOS._colorsEnabled = false;
-        Serial.println("Colors disabled");
+        out().println("Colors disabled");
     } else {
-        Serial.println("Usage: color [on|off]");
+        out().println("Usage: color [on|off]");
     }
 }
 
@@ -652,7 +678,7 @@ void PapilioOSClass::handleTab() {
     
     if (matchCount == 0) {
         // No matches, beep
-        Serial.print('\a');
+        out().print('\a');
     } else if (matchCount == 1) {
         // Single match - complete it
         const char* completion = matches[0];
@@ -666,7 +692,7 @@ void PapilioOSClass::handleTab() {
         _cmdIndex = strlen(_cmdBuffer);
         
         // Display completed command
-        Serial.print(_cmdBuffer);
+        out().print(_cmdBuffer);
     } else {
         // Multiple matches - find common prefix
         char commonPrefix[64];
@@ -698,22 +724,22 @@ void PapilioOSClass::handleTab() {
             strncpy(_cmdBuffer, commonPrefix, PAPILIO_OS_MAX_CMD_LENGTH - 1);
             _cmdBuffer[PAPILIO_OS_MAX_CMD_LENGTH - 1] = '\0';
             _cmdIndex = strlen(_cmdBuffer);
-            Serial.print(_cmdBuffer);
+            out().print(_cmdBuffer);
         } else {
             // Already at common prefix, show all matches
-            Serial.println();
-            Serial.println("Possible completions:");
+            out().println();
+            out().println("Possible completions:");
             for (int i = 0; i < matchCount; i++) {
-                Serial.printf("  %s\n", matches[i]);
+                out().printf("  %s\n", matches[i]);
             }
             
             // Redraw prompt and partial command
 #if PAPILIO_OS_ENABLE_COLORS
-            Serial.printf("%s%s%s", color(PAPILIO_COLOR_PROMPT), _prompt, color(PAPILIO_COLOR_RESET));
+            out().printf("%s%s%s", color(PAPILIO_COLOR_PROMPT), _prompt, color(PAPILIO_COLOR_RESET));
 #else
-            Serial.print(_prompt);
+            out().print(_prompt);
 #endif
-            Serial.print(_cmdBuffer);
+            out().print(_cmdBuffer);
         }
     }
 }
@@ -841,13 +867,13 @@ bool PapilioOSClass::removeAlias(const char* name) {
 
 void PapilioOSClass::listAliases() {
     if (_aliasCount == 0) {
-        Serial.println("No aliases defined");
+        out().println("No aliases defined");
         return;
     }
     
-    Serial.println("Defined aliases:");
+    out().println("Defined aliases:");
     for (int i = 0; i < _aliasCount; i++) {
-        Serial.printf("  %s -> %s\n", _aliases[i].name, _aliases[i].expansion);
+        out().printf("  %s -> %s\n", _aliases[i].name, _aliases[i].expansion);
     }
 }
 
@@ -934,7 +960,7 @@ void PapilioOSClass::handleArrowUp() {
     _cmdIndex = strlen(_cmdBuffer);
     
     // Display the command
-    Serial.print(_cmdBuffer);
+    out().print(_cmdBuffer);
 }
 
 void PapilioOSClass::handleArrowDown() {
@@ -953,7 +979,7 @@ void PapilioOSClass::handleArrowDown() {
         _cmdIndex = strlen(_cmdBuffer);
         
         // Display the command
-        Serial.print(_cmdBuffer);
+        out().print(_cmdBuffer);
     } else {
         // At newest, clear to empty
         _historyIndex = -1;
@@ -965,32 +991,214 @@ void PapilioOSClass::handleArrowDown() {
 
 void PapilioOSClass::clearLine() {
     // Move cursor to start of line and clear to end
-    Serial.print("\r");  // Carriage return
+    out().print("\r");  // Carriage return
 #if PAPILIO_OS_ENABLE_COLORS
-    Serial.printf("%s%s%s", color(PAPILIO_COLOR_PROMPT), _prompt, color(PAPILIO_COLOR_RESET));
+    out().printf("%s%s%s", color(PAPILIO_COLOR_PROMPT), _prompt, color(PAPILIO_COLOR_RESET));
 #else
-    Serial.print(_prompt);
+    out().print(_prompt);
 #endif
     // Clear rest of line with spaces
     for (int i = 0; i < PAPILIO_OS_MAX_CMD_LENGTH; i++) {
-        Serial.print(" ");
+        out().print(" ");
     }
-    Serial.print("\r");  // Return to start
+    out().print("\r");  // Return to start
 #if PAPILIO_OS_ENABLE_COLORS
-    Serial.printf("%s%s%s", color(PAPILIO_COLOR_PROMPT), _prompt, color(PAPILIO_COLOR_RESET));
+    out().printf("%s%s%s", color(PAPILIO_COLOR_PROMPT), _prompt, color(PAPILIO_COLOR_RESET));
 #else
-    Serial.print(_prompt);
+    out().print(_prompt);
 #endif
 }
 
 void PapilioOSClass::redrawLine() {
-    Serial.print("\r");  // Carriage return to start
+    out().print("\r");  // Carriage return to start
 #if PAPILIO_OS_ENABLE_COLORS
-    Serial.printf("%s%s%s", color(PAPILIO_COLOR_PROMPT), _prompt, color(PAPILIO_COLOR_RESET));
+    out().printf("%s%s%s", color(PAPILIO_COLOR_PROMPT), _prompt, color(PAPILIO_COLOR_RESET));
 #else
-    Serial.print(_prompt);
+    out().print(_prompt);
 #endif
-    Serial.print(_cmdBuffer);
+    out().print(_cmdBuffer);
+}
+
+// ---------------------------------------------------------------------------
+// Output redirection, execute(), JSON description (AI control)
+// ---------------------------------------------------------------------------
+
+Print& PapilioOSClass::out() {
+    return _out ? *_out : (Print&)Serial;
+}
+
+namespace {
+class CaptureOutput : public Print {
+public:
+    explicit CaptureOutput(String& target) : _target(target) {}
+    size_t write(uint8_t c) override { _target += (char)c; return 1; }
+    size_t write(const uint8_t* buffer, size_t size) override {
+        _target.concat((const char*)buffer, size);
+        return size;
+    }
+private:
+    String& _target;
+};
+}
+
+// Find the command for a tokenised line. Built-ins have module "". Returns the
+// handler arguments (argv[0] = command name) or nullptr.
+PapilioCommand* PapilioOSClass::resolveCommand(int& argc, char** argv, char**& handlerArgv, int& handlerArgc) {
+    PapilioCommand* cmd = findCommand("", argv[0]);
+    if (cmd && cmd->handler) {
+        handlerArgv = argv;
+        handlerArgc = argc;
+        return cmd;
+    }
+    if (argc >= 2) {
+        cmd = findCommand(argv[0], argv[1]);
+        if (cmd && cmd->handler) {
+            handlerArgv = &argv[1];
+            handlerArgc = argc - 1;
+            return cmd;
+        }
+    }
+    return nullptr;
+}
+
+PapilioExecStatus PapilioOSClass::execute(const char* line, String& output, bool readOnlyOnly) {
+    output = "";
+    if (!line) return PAPILIO_EXEC_EMPTY;
+    if (_out) return PAPILIO_EXEC_BUSY;
+
+    char buffer[PAPILIO_OS_MAX_CMD_LENGTH];
+    strncpy(buffer, line, sizeof(buffer) - 1);
+    buffer[sizeof(buffer) - 1] = '\0';
+
+    char* argv[PAPILIO_OS_MAX_ARGS];
+    int argc = 0;
+    char* token = strtok(buffer, " \t");
+    while (token && argc < PAPILIO_OS_MAX_ARGS) {
+        argv[argc++] = token;
+        token = strtok(nullptr, " \t");
+    }
+    if (argc == 0) return PAPILIO_EXEC_EMPTY;
+
+    char** handlerArgv = nullptr;
+    int handlerArgc = 0;
+    PapilioCommand* cmd = resolveCommand(argc, argv, handlerArgv, handlerArgc);
+    if (!cmd) return PAPILIO_EXEC_UNKNOWN;
+    if (readOnlyOnly && !cmd->readOnly) return PAPILIO_EXEC_NOT_READ_ONLY;
+
+    int required = 0;
+    for (uint8_t i = 0; i < cmd->argCount; i++) {
+        if (cmd->args[i].required) required++;
+    }
+    if (handlerArgc - 1 < required) return PAPILIO_EXEC_BAD_ARGS;
+
+    CaptureOutput capture(output);
+    _out = &capture;
+    cmd->handler(handlerArgc, handlerArgv);
+    _out = nullptr;
+    return PAPILIO_EXEC_OK;
+}
+
+static void jsonString(Print& to, const char* text) {
+    to.print('"');
+    for (const char* p = text ? text : ""; *p; p++) {
+        char c = *p;
+        if (c == '"' || c == '\\') { to.print('\\'); to.print(c); }
+        else if (c == '\n') to.print("\\n");
+        else if ((uint8_t)c < 32) to.print(' ');
+        else to.print(c);
+    }
+    to.print('"');
+}
+
+void PapilioOSClass::describeJson(Print& to) {
+    static const char* const typeNames[] = {"string", "int", "flag"};
+    to.print("{\"commands\":[");
+    for (int i = 0; i < _commandCount; i++) {
+        const PapilioCommand& c = _commands[i];
+        if (i) to.print(',');
+        to.print("{\"module\":");  jsonString(to, c.module);
+        to.print(",\"command\":"); jsonString(to, c.command);
+        to.print(",\"help\":");    jsonString(to, c.help);
+        to.print(",\"readOnly\":"); to.print(c.readOnly ? "true" : "false");
+        to.print(",\"args\":[");
+        for (uint8_t a = 0; a < c.argCount; a++) {
+            if (a) to.print(',');
+            to.print("{\"name\":"); jsonString(to, c.args[a].name);
+            to.print(",\"type\":"); jsonString(to, typeNames[c.args[a].type <= PAPILIO_ARG_FLAG ? c.args[a].type : 0]);
+            to.print(",\"required\":"); to.print(c.args[a].required ? "true" : "false");
+            to.print(",\"help\":"); jsonString(to, c.args[a].help);
+            to.print('}');
+        }
+        to.print("]}");
+    }
+    to.print("]}\n");
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking tutorial
+// ---------------------------------------------------------------------------
+
+bool PapilioOSClass::isTutorialActive() const {
+    return _tutorial.active;
+}
+
+bool PapilioOSClass::startTutorial(const char* title, const PapilioTutorialStep* steps, size_t count,
+                                   const char* outro) {
+    if (!_inCLIMode || _tutorial.active || !steps || count == 0) {
+        return false;
+    }
+    _tutorial.title = title;
+    _tutorial.steps = steps;
+    _tutorial.count = count;
+    _tutorial.index = 0;
+    _tutorial.outro = outro;
+    _tutorial.dispatching = false;
+    _tutorial.active = true;
+
+    out().println("\n========================================");
+    out().printf("   %s\n", title ? title : "Tutorial");
+    out().println("========================================\n");
+    out().println("Press Enter to run each step. Type 'exit' to quit the tutorial.");
+    tutorialPrompt();
+    return true;
+}
+
+void PapilioOSClass::tutorialPrompt() {
+    const PapilioTutorialStep& step = _tutorial.steps[_tutorial.index];
+    out().printf("\nStep %u of %u: %s\n", (unsigned)(_tutorial.index + 1), (unsigned)_tutorial.count,
+                 step.description ? step.description : "");
+    out().printf("Command: %s\n", step.command);
+    out().print("Press Enter to run it (or type 'exit'): ");
+}
+
+void PapilioOSClass::tutorialLine(const char* line) {
+    while (*line == ' ' || *line == '\t') line++;
+    if (strcasecmp(line, "exit") == 0 || strcasecmp(line, "quit") == 0) {
+        _tutorial.active = false;
+        out().println("Tutorial exited.");
+        return;
+    }
+
+    const PapilioTutorialStep& step = _tutorial.steps[_tutorial.index];
+    out().printf("> %s\n", step.command);
+
+    // Run the step through the normal dispatcher
+    strncpy(_cmdBuffer, step.command, PAPILIO_OS_MAX_CMD_LENGTH - 1);
+    _cmdBuffer[PAPILIO_OS_MAX_CMD_LENGTH - 1] = '\0';
+    _tutorial.dispatching = true;
+    executeCommand();
+    _tutorial.dispatching = false;
+
+    _tutorial.index++;
+    if (_tutorial.index >= _tutorial.count) {
+        _tutorial.active = false;
+        out().println("\n========================================");
+        out().println("   Tutorial complete");
+        out().println("========================================");
+        if (_tutorial.outro) out().println(_tutorial.outro);
+    } else {
+        tutorialPrompt();
+    }
 }
 
 #else // ENABLE_PAPILIO_OS not defined

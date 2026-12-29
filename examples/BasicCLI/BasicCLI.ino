@@ -15,7 +15,8 @@
  * will automatically appear in the help system.
  */
 
-#define ENABLE_PAPILIO_OS
+// ENABLE_PAPILIO_OS must come from the build, not from a #define in this file:
+//   platformio.ini:  build_flags = -DENABLE_PAPILIO_OS
 #include <PapilioOS.h>
 
 void setup() {
