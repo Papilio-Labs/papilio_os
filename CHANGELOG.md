@@ -2,7 +2,7 @@
 
 All notable changes to the Papilio OS CLI framework will be documented in this file.
 
-## [0.4.0] - unreleased
+## [0.4.0] - 2026-12-29
 
 ### Added
 - Machine mode: framed JSON on the serial port for AI control. A request is one line `@papilio {"id":1,"op":"call",...}`; the reply is one line `@papilio {"id":1,"ok":true,...}`. Ops: `hello`, `list`, `call`. Works whether or not the CLI is open (`PAPILIO_OS_ENABLE_MACHINE`, default on)
