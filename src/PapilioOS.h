@@ -114,6 +114,26 @@
 // Command handler function type
 typedef void (*PapilioCommandHandler)(int argc, char** argv);
 
+/// Argument types for command argument specs
+enum PapilioArgType : uint8_t {
+    PAPILIO_ARG_STRING = 0,
+    PAPILIO_ARG_INT,       ///< decimal or 0x hex
+    PAPILIO_ARG_FLAG       ///< a bare word such as "on" or "off"
+};
+
+/**
+ * @brief Describes one argument of a command (for AI control and tooling)
+ *
+ * Specs are optional. The interactive CLI ignores them; execute() uses the
+ * number of required arguments, describeJson() publishes all of them.
+ */
+struct PapilioArgSpec {
+    const char* name;        ///< Argument name, e.g. "addr"
+    PapilioArgType type;     ///< Value type
+    bool required;           ///< false = optional
+    const char* help;        ///< One-line description (may be nullptr)
+};
+
 /**
  * @brief Registered command structure
  */
@@ -122,6 +142,25 @@ struct PapilioCommand {
     const char* command;     ///< Command name (e.g., "list")
     PapilioCommandHandler handler; ///< Function to call
     const char* help;        ///< Help text for this command
+    const PapilioArgSpec* args; ///< Optional argument specs (may be nullptr)
+    uint8_t argCount;        ///< Number of entries in args
+    bool readOnly;           ///< true = command never changes hardware or state
+};
+
+/// One step of a non-blocking tutorial (see PapilioOSClass::startTutorial)
+struct PapilioTutorialStep {
+    const char* description; ///< What the step shows
+    const char* command;     ///< Full command line run when the user presses Enter
+};
+
+/// Result of PapilioOSClass::execute()
+enum PapilioExecStatus : uint8_t {
+    PAPILIO_EXEC_OK = 0,
+    PAPILIO_EXEC_EMPTY,          ///< empty line
+    PAPILIO_EXEC_UNKNOWN,        ///< no such command
+    PAPILIO_EXEC_NOT_READ_ONLY,  ///< readOnlyOnly was set and the command is not marked read-only
+    PAPILIO_EXEC_BAD_ARGS,       ///< fewer arguments than the spec requires
+    PAPILIO_EXEC_BUSY            ///< another execute() is already capturing output
 };
 
 #if PAPILIO_OS_ENABLE_ALIASES
@@ -148,9 +187,10 @@ struct PapilioAlias {
  * - Built-in help system
  * - Output suppression in CLI mode
  * 
- * Usage:
+ * Usage (ENABLE_PAPILIO_OS must be a build flag, -DENABLE_PAPILIO_OS in
+ * platformio.ini build_flags. A #define in the sketch is not seen by the
+ * library .cpp files and gives link errors):
  * ```cpp
- * #define ENABLE_PAPILIO_OS
  * #include <PapilioOS.h>
  * 
  * void setup() {
@@ -190,6 +230,10 @@ public:
      */
     void handle();
 
+    /// Aliases for handle(); one loop call is enough, use whichever name your code already has
+    inline void process() { handle(); }
+    inline void update() { handle(); }
+
     /**
      * @brief Check if currently in CLI mode
      * 
@@ -208,6 +252,64 @@ public:
      */
     bool registerCommand(const char* module, const char* command,
                         PapilioCommandHandler handler, const char* help = nullptr);
+
+    /**
+     * @brief Register a command with argument specs and a read-only flag
+     *
+     * Safe to call from a global plugin object's constructor, before setup()
+     * and before the PapilioOS global is constructed: the command table is
+     * statically allocated and zero-initialised.
+     *
+     * @param args Array of argument specs (must stay valid, use static const)
+     * @param argCount Number of specs
+     * @param readOnly true if the command never changes hardware or state
+     */
+    bool registerCommand(const char* module, const char* command,
+                        PapilioCommandHandler handler, const char* help,
+                        const PapilioArgSpec* args, uint8_t argCount, bool readOnly);
+
+    /**
+     * @brief Run a command line and capture what it prints (for AI control)
+     *
+     * Not used by the interactive CLI. Handlers that print through
+     * PapilioOS.out() are captured; handlers that still print to Serial
+     * directly are not.
+     *
+     * @param line Command line, e.g. "wb_register read 3"
+     * @param output Receives the captured text
+     * @param readOnlyOnly true = refuse commands not registered as read-only
+     */
+    PapilioExecStatus execute(const char* line, String& output, bool readOnlyOnly = false);
+
+    /**
+     * @brief Print all commands, their help, read-only flags and argument specs as JSON
+     */
+    void describeJson(Print& to);
+
+    /**
+     * @brief Where command handlers should print: Serial, or the capture buffer inside execute()
+     */
+    static Print& out();
+
+    /**
+     * @brief Start a non-blocking, step-by-step tutorial from a command handler
+     *
+     * Each time the user presses Enter the current step's command runs and
+     * the next step is shown; typing exit or quit ends it. Nothing blocks, so
+     * loop() keeps running. Replaces hand-written tutorials that wait in
+     * while (!Serial.available()) delay(10).
+     *
+     * @param title Heading shown at the start
+     * @param steps Array of steps (must stay valid, use static const)
+     * @param count Number of steps
+     * @param outro Optional closing text
+     * @return false if the CLI is not active or another tutorial is running
+     */
+    bool startTutorial(const char* title, const PapilioTutorialStep* steps, size_t count,
+                       const char* outro = nullptr);
+
+    /// true while a tutorial is waiting for the user
+    bool isTutorialActive() const;
 
     /**
      * @brief Print text only when not in CLI mode
@@ -301,9 +403,29 @@ private:
     char _cmdBuffer[PAPILIO_OS_MAX_CMD_LENGTH];
     int _cmdIndex;
     
-    // Registered commands
-    PapilioCommand _commands[PAPILIO_OS_MAX_COMMANDS];
-    int _commandCount;
+    // Registered commands. Static so they are zero-initialised before any
+    // constructor runs: a global plugin object may register before the
+    // PapilioOS global has been constructed.
+    static PapilioCommand _commands[PAPILIO_OS_MAX_COMMANDS];
+    static int _commandCount;
+
+    // Output redirection used by execute()
+    static Print* _out;
+
+    // Tutorial state
+    struct TutorialState {
+        const char* title;
+        const PapilioTutorialStep* steps;
+        size_t count;
+        size_t index;
+        const char* outro;
+        bool active;
+        bool dispatching;
+    };
+    TutorialState _tutorial;
+    void tutorialPrompt();
+    void tutorialLine(const char* line);
+    PapilioCommand* resolveCommand(int& argc, char** argv, char**& handlerArgv, int& handlerArgc);
 
 #if PAPILIO_OS_ENABLE_HISTORY
     // Command history
@@ -399,7 +521,12 @@ class PapilioOSClass {
 public:
     inline bool begin(const char* keyword = nullptr) { (void)keyword; return true; }
     inline void handle() {}
+    inline void process() {}
+    inline void update() {}
     inline bool isInCLIMode() const { return false; }
+    inline bool registerCommand(const char*, const char*, void(*)(int, char**), const char*,
+                                const void*, uint8_t, bool) { return false; }
+    inline static Print& out() { return Serial; }
     inline bool registerCommand(const char*, const char*, void(*)(int, char**), const char* = nullptr) { return false; }
     inline void printIfNotCLI(const char* text) { Serial.print(text); }
     inline void exitCLI() {}

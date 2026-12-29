@@ -2,6 +2,22 @@
 
 All notable changes to the Papilio OS CLI framework will be documented in this file.
 
+## [0.3.0] - unreleased
+
+### Added
+- Safe registration from global plugin objects (static, zero-initialised command table)
+- `process()` and `update()` aliases for `handle()`
+- `PapilioOS.startTutorial()`: shared non-blocking tutorial helper
+- `PapilioOS.out()`: output goes to Serial, or to a capture buffer inside `execute()`
+- Per-command argument specs and a read-only flag (`registerCommand` overload)
+- `PapilioOS.execute(line, output, readOnlyOnly)` and `PapilioOS.describeJson()` for the AI control phase
+- `examples/GlobalPlugin`
+
+### Changed
+- Documented that `ENABLE_PAPILIO_OS` must be a build flag, not a `#define` in the sketch (BasicCLI fixed)
+- `executeCommand` alias expansion now compiles when `PAPILIO_OS_ENABLE_ALIASES` is 1 (was `#ifdef`, always true)
+- The interactive CLI is unchanged for people
+
 ## [0.2.0] - 2026-01-16
 
 ### Added

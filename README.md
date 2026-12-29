@@ -28,10 +28,15 @@ build_flags =
 monitor_filters = colorize  # Enable ANSI color display
 ```
 
+> **`ENABLE_PAPILIO_OS` must be a build flag.** The library's plugin code lives in
+> `.cpp` files of the libraries, and those only see flags from `build_flags`.
+> A `#define ENABLE_PAPILIO_OS` at the top of the sketch enables only the sketch's own
+> view of the header and gives link errors such as `undefined reference to PapilioOSClass::begin`.
+
 ### 2. Include and Initialize
 
 ```cpp
-#define ENABLE_PAPILIO_OS  // Or set via build flags
+// ENABLE_PAPILIO_OS comes from build_flags, not from a #define here
 #include <PapilioOS.h>
 
 void setup() {
@@ -167,6 +172,57 @@ void MyLibraryOS::handleTutorial(int argc, char** argv) {
 #endif // ENABLE_PAPILIO_OS
 ```
 
+### Global plugin objects are safe
+
+The command table is statically allocated and zero-initialised, so a plugin object
+declared as a global (`MyLibraryOS plugin(&device);` at file scope) may register
+before the `PapilioOS` global has been constructed. C++ does not define the order of
+global construction across files, and registering into a not-yet-constructed object used to
+lose commands. Plugins registered in `setup()` still work as before.
+
+### Tutorials without blocking
+
+Use `PapilioOS.startTutorial()` from a `tutorial` command handler instead of waiting in a
+`while (!Serial.available()) delay(10);` loop. Each Enter runs the current step's command line
+through the normal dispatcher and shows the next step; `exit` or `quit` ends it.
+`loop()` keeps running and nothing blocks.
+
+```cpp
+void MyLibraryOS::handleTutorial(int argc, char** argv) {
+    static const PapilioTutorialStep steps[] = {
+        {"Check the device status", "mylib status"},
+        {"Read a value",            "mylib read 0"},
+    };
+    PapilioOS.startTutorial("MyLibrary tutorial", steps, 2, "Run 'mylib help' for more.");
+}
+```
+
+### Print through `PapilioOS.out()`
+
+Command handlers should print with `PapilioOS.out().println(...)` / `.printf(...)` instead of
+`Serial`. It is `Serial` in the interactive CLI and the capture buffer inside `execute()`.
+
+### Argument specs, read-only commands and captured output (for AI control)
+
+Optional, and invisible in the interactive CLI:
+
+```cpp
+static const PapilioArgSpec readArgs[] = {
+    {"addr", PAPILIO_ARG_INT, true, "Register address"},
+};
+PapilioOS.registerCommand("mylib", "read", handleRead, "Read a register",
+                          readArgs, 1, /*readOnly=*/true);
+
+String output;
+PapilioExecStatus status = PapilioOS.execute("mylib read 3", output, /*readOnlyOnly=*/true);
+// status: PAPILIO_EXEC_OK, _UNKNOWN, _NOT_READ_ONLY, _BAD_ARGS, _EMPTY or _BUSY
+PapilioOS.describeJson(Serial);   // every command with help, readOnly and argument specs as JSON
+```
+
+Commands registered the old way (no specs) count as not read-only, so
+`readOnlyOnly` refuses them. Output is captured only from handlers that print
+through `PapilioOS.out()`.
+
 ### Command Handler Signature
 
 ```cpp
@@ -194,7 +250,8 @@ Initialize the CLI framework. Call after `Serial.begin()`.
 ```cpp
 void handle();
 ```
-Process serial input. Call frequently in `loop()`.
+Process serial input. Call frequently in `loop()`. This is the one loop call;
+`process()` and `update()` are aliases that do the same thing, so older sketches keep working.
 
 #### State
 
