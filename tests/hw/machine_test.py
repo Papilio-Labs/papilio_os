@@ -110,6 +110,28 @@ check("argument with a space refused", r and r["status"] == "bad_request", r)
 r, _ = send({"op": "call", "line": "demo show " + "x" * 200})
 check("line too long for the command buffer", r is not None, r)
 
+# Strict request syntax
+for name, raw in [
+    ("trailing text after the object", PREFIX + '{"id":1,"op":"hello"} x'),
+    ("trailing comma in the object", PREFIX + '{"id":1,"op":"hello",}'),
+    ("trailing comma in an array", PREFIX + '{"id":1,"op":"call","module":"demo","command":"count","args":["1",]}'),
+    ("unquoted token in args", PREFIX + '{"id":1,"op":"call","module":"demo","command":"count","args":[garbage]}'),
+    ("args is not an array", PREFIX + '{"id":1,"op":"call","module":"demo","command":"count","args":2}'),
+    ("id is not a number", PREFIX + '{"id":"x","op":"hello"}'),
+    ("op is a number", PREFIX + '{"id":1,"op":5}'),
+    ("lone surrogate escape", PREFIX + '{"id":1,"op":"call","line":"demo show \\ud800"}'),
+]:
+    r, _ = send(raw=raw)
+    check(name + " is bad_request", r and r["status"] == "bad_request", r)
+r, _ = send({"op": "call", "module": "demo", "command": "show"})
+shown = int(r["output"].split("counter = ")[1].split()[0])
+r, _ = send(raw=PREFIX + '{"id":5,"op":"call","module":"demo","command":"count","args":["\\u0031"]}')
+check("unicode escape is decoded, not replaced", r and r["ok"] and "counter = %d" % (shown + 1) in r["output"], r)
+r, _ = send(raw=PREFIX + '{"id":6,"op":"call","module":"demo","command":"show","args":["caf\\u00e9","\\ud83d\\ude00"]}')
+check("non-ASCII and surrogate pair accepted", r and r["status"] != "bad_request", r)
+r, other = send({"op": "hello"})
+check("replies start on their own line", r is not None and not any(l.startswith(PREFIX) for l in other), (r, other))
+
 # Sketch prints between requests do not confuse the reader (the demo prints [tick N] every 5 s)
 r, other = send({"op": "hello"}, wait=6)
 check("reply found among ticks", r is not None and r["ok"], (r, other))

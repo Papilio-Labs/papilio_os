@@ -489,11 +489,11 @@ private:
     bool machineFeed(char c);
     void machineLine(const char* json);
     void machineEvent(const char* event, const char* name);
+#endif
     static void handleSysInfo(int argc, char** argv);
     static void handleSysPause(int argc, char** argv);
     static void handleSysResume(int argc, char** argv);
     static void handleSysBreakpoints(int argc, char** argv);
-#endif
     void handleNormalChar(char c);
 
 #if PAPILIO_OS_ENABLE_HISTORY

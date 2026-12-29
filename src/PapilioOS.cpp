@@ -81,7 +81,6 @@ bool PapilioOSClass::begin(const char* keyword) {
     registerCommand("", "exit", handleExit, "Exit Papilio OS CLI");
     registerCommand("", "quit", handleExit, "Exit Papilio OS CLI");
     registerCommand("", "modules", handleModules, "List all registered modules");
-#if PAPILIO_OS_ENABLE_MACHINE
     static const PapilioArgSpec bpArgs[] = {{"state", PAPILIO_ARG_FLAG, false, "on or off; omit to show"}};
     registerCommand("sys", "info", handleSysInfo, "Firmware, Papilio OS version, modules, pause state",
                     nullptr, 0, true);
@@ -93,7 +92,6 @@ bool PapilioOSClass::begin(const char* keyword) {
                     nullptr, 0, false);
     registerCommand("sys", "breakpoints", handleSysBreakpoints, "Turn breakpoints on or off, or show the state",
                     bpArgs, 1, false);
-#endif
     
 #if PAPILIO_OS_ENABLE_ALIASES
     registerCommand("", "alias", handleAlias, "Define alias: alias <name> <expansion>");
@@ -1272,6 +1270,7 @@ bool PapilioOSClass::breakpointsEnabled() const { return _bpEnabled; }
 
 bool PapilioOSClass::breakpoint(const char* name) {
     if (!_bpEnabled || !_initialized) return false;
+    if (_out) return false;  // inside a captured call: nothing could resume it
     _paused = true;
     _bpName = name ? name : "";
 #if PAPILIO_OS_ENABLE_MACHINE
@@ -1323,6 +1322,7 @@ const char* mString(const char* p, char* out, size_t cap) {
     while (*p && *p != '"') {
         char ch = *p++;
         if (ch == '\\') {
+            if (!*p) return nullptr;
             char e = *p++;
             switch (e) {
                 case 'n': ch = '\n'; break;
@@ -1341,8 +1341,33 @@ const char* mString(const char* p, char* out, size_t cap) {
                         else if (hx >= 'A' && hx <= 'F') v |= hx - 'A' + 10;
                         else return nullptr;
                     }
-                    ch = v < 128 ? (char)v : '?';
-                    break;
+                    if (v >= 0xD800 && v <= 0xDBFF) {  // high surrogate: a low one must follow
+                        if (p[0] != '\\' || p[1] != 'u') return nullptr;
+                        p += 2;
+                        unsigned lo = 0;
+                        for (int i = 0; i < 4; i++) {
+                            char hx = *p++;
+                            lo <<= 4;
+                            if (hx >= '0' && hx <= '9') lo |= hx - '0';
+                            else if (hx >= 'a' && hx <= 'f') lo |= hx - 'a' + 10;
+                            else if (hx >= 'A' && hx <= 'F') lo |= hx - 'A' + 10;
+                            else return nullptr;
+                        }
+                        if (lo < 0xDC00 || lo > 0xDFFF) return nullptr;
+                        v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                    } else if (v >= 0xDC00 && v <= 0xDFFF) {
+                        return nullptr;  // lone low surrogate
+                    }
+                    if (v == 0) return nullptr;  // NUL would end the string early
+                    char enc[4];
+                    int el = 0;
+                    if (v < 0x80) enc[el++] = (char)v;
+                    else if (v < 0x800) { enc[el++] = (char)(0xC0 | (v >> 6)); enc[el++] = (char)(0x80 | (v & 0x3F)); }
+                    else if (v < 0x10000) { enc[el++] = (char)(0xE0 | (v >> 12)); enc[el++] = (char)(0x80 | ((v >> 6) & 0x3F)); enc[el++] = (char)(0x80 | (v & 0x3F)); }
+                    else { enc[el++] = (char)(0xF0 | (v >> 18)); enc[el++] = (char)(0x80 | ((v >> 12) & 0x3F)); enc[el++] = (char)(0x80 | ((v >> 6) & 0x3F)); enc[el++] = (char)(0x80 | (v & 0x3F)); }
+                    if (n + el + 1 > cap) return nullptr;
+                    for (int i = 0; i < el; i++) out[n++] = enc[i];
+                    continue;
                 }
                 default: return nullptr;
             }
@@ -1364,6 +1389,16 @@ const char* mLiteral(const char* p, char* out, size_t cap) {
     }
     if (n == 0) return nullptr;
     out[n] = '\0';
+    // only JSON literals: true, false, null or a number
+    if (strcmp(out, "true") && strcmp(out, "false") && strcmp(out, "null")) {
+        bool digits = false;
+        for (size_t i = 0; out[i]; i++) {
+            char d = out[i];
+            if (d >= '0' && d <= '9') digits = true;
+            else if (d != '.' && d != 'e' && d != 'E' && d != '+' && d != '-') return nullptr;
+        }
+        if (!digits) return nullptr;
+    }
     return p;
 }
 
@@ -1386,9 +1421,11 @@ bool mParse(const char* json, MachineReq& r) {
     const char* p = mSkip(json);
     if (*p != '{') return false;
     p++;
+    bool comma = false;
     for (;;) {
         p = mSkip(p);
-        if (*p == '}') break;
+        if (*p == '}') { if (comma) return false; break; }
+        comma = false;
         char key[24];
         p = mString(p, key, sizeof(key));
         if (!p) return false;
@@ -1405,21 +1442,27 @@ bool mParse(const char* json, MachineReq& r) {
             else if (!strcmp(key, "line")) { strcpy(r.line, val); r.hasLine = true; }
             else if (!strcmp(key, "id") || !strcmp(key, "from") || !strcmp(key, "args")) return false;  // wrong type
         } else if (*p == '[') {
+            if (!strcmp(key, "op") || !strcmp(key, "module") || !strcmp(key, "command") || !strcmp(key, "line") ||
+                !strcmp(key, "id") || !strcmp(key, "from")) return false;  // wrong type
             p++;
+            bool acomma = false;
             for (;;) {
                 p = mSkip(p);
-                if (*p == ']') { p++; break; }
+                if (*p == ']') { if (acomma) return false; p++; break; }
+                acomma = false;
                 char val[48];
                 p = (*p == '"') ? mString(p, val, sizeof(val)) : mLiteral(p, val, sizeof(val));
                 if (!p) return false;
                 if (!strcmp(key, "args") && !mAppendArg(r, val)) return false;
                 p = mSkip(p);
-                if (*p == ',') p++;
+                if (*p == ',') { p++; acomma = true; }
                 else if (*p != ']') return false;
             }
         } else if (*p == '{') {
             return false;
         } else {
+            if (!strcmp(key, "op") || !strcmp(key, "module") || !strcmp(key, "command") || !strcmp(key, "line") ||
+                !strcmp(key, "args")) return false;  // wrong type
             char tok[24];
             p = mLiteral(p, tok, sizeof(tok));
             if (!p) return false;
@@ -1435,10 +1478,11 @@ bool mParse(const char* json, MachineReq& r) {
             }
         }
         p = mSkip(p);
-        if (*p == ',') p++;
+        if (*p == ',') { p++; comma = true; }
         else if (*p != '}') return false;
     }
-    return true;
+    p = mSkip(p + 1);
+    return *p == '\0';  // nothing may follow the closing brace
 }
 
 // Append text to a JSON string: quotes, backslashes and control characters escaped
@@ -1473,9 +1517,12 @@ const char* mStatusName(PapilioExecStatus s) {
     return "unknown";
 }
 
+bool gMachineCli = false;  // CLI open: a prompt may be on the current line
+
 void mSend(const String& body) {
     String s;
     s.reserve(body.length() + 12);
+    if (gMachineCli) s += '\n';
     s += "@papilio ";
     s += body;
     s += '\n';
@@ -1495,6 +1542,7 @@ void mFail(const MachineReq* r, const char* status) {
 
 bool PapilioOSClass::machineFeed(char c) {
     static const char kPrefix[] = "@papilio ";
+    gMachineCli = _inCLIMode;
     if (_mActive) {
         if (c == '\n') {
             _mBuf[_mLen] = '\0';
@@ -1534,11 +1582,12 @@ bool PapilioOSClass::machineFeed(char c) {
         _mMatch = 1;
         return true;
     }
-    _mAtLineStart = (c == '\n' || c == '\r');
+    if (c != 0x1B) _mAtLineStart = (c == '\n' || c == '\r');  // ESC toggles the CLI; it is not line content
     return false;
 }
 
 void PapilioOSClass::machineEvent(const char* event, const char* name) {
+    gMachineCli = _inCLIMode;
     String b = "{\"event\":";
     mEscape(b, event, strlen(event));
     b += ",\"name\":";
@@ -1612,6 +1661,7 @@ void PapilioOSClass::machineLine(const char* json) {
 #endif
         bool truncated = output.length() > 1200;
         size_t len = truncated ? 1200 : output.length();
+        while (truncated && len > 0 && (((uint8_t)output[len]) & 0xC0) == 0x80) len--;  // keep UTF-8 whole
         String b = "{\"id\":" + String(r.id) + (st == PAPILIO_EXEC_OK ? ",\"ok\":true" : ",\"ok\":false");
         b += String(",\"status\":\"") + mStatusName(st) + "\",\"output\":";
         mEscape(b, output.c_str(), len);
@@ -1623,6 +1673,8 @@ void PapilioOSClass::machineLine(const char* json) {
 
     mFail(&r, "bad_request");
 }
+
+#endif  // PAPILIO_OS_ENABLE_MACHINE
 
 void PapilioOSClass::handleSysInfo(int, char**) {
     Print& o = PapilioOS.out();
@@ -1667,7 +1719,6 @@ void PapilioOSClass::handleSysBreakpoints(int argc, char** argv) {
     PapilioOS.out().printf("Breakpoints: %s\n", PapilioOS.breakpointsEnabled() ? "on" : "off");
 }
 
-#endif  // PAPILIO_OS_ENABLE_MACHINE
 
 #else // ENABLE_PAPILIO_OS not defined
 
