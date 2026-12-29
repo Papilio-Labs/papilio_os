@@ -37,7 +37,19 @@ PapilioOSClass::PapilioOSClass()
     , _colorsEnabled(true)  // Default: colors on
 #endif
     , _escState(ESC_NONE)
-    , _escIndex(0) {
+    , _escIndex(0)
+    , _paused(false)
+    , _bpEnabled(false)
+    , _bpName(nullptr)
+    , _machineExec(false)
+#if PAPILIO_OS_ENABLE_MACHINE
+    , _mLen(0)
+    , _mMatch(0)
+    , _mActive(false)
+    , _mOverflow(false)
+    , _mAtLineStart(true)
+#endif
+{
     memset(_keywordBuffer, 0, sizeof(_keywordBuffer));
     memset(_cmdBuffer, 0, sizeof(_cmdBuffer));
     memset(&_tutorial, 0, sizeof(_tutorial));
@@ -69,6 +81,17 @@ bool PapilioOSClass::begin(const char* keyword) {
     registerCommand("", "exit", handleExit, "Exit Papilio OS CLI");
     registerCommand("", "quit", handleExit, "Exit Papilio OS CLI");
     registerCommand("", "modules", handleModules, "List all registered modules");
+    static const PapilioArgSpec bpArgs[] = {{"state", PAPILIO_ARG_FLAG, false, "on or off; omit to show"}};
+    registerCommand("sys", "info", handleSysInfo, "Firmware, Papilio OS version, modules, pause state",
+                    nullptr, 0, true);
+    registerCommand("sys", "pause", handleSysPause, "Pause the sketch (it must check isPaused())",
+                    nullptr, 0, false);
+    registerCommand("sys", "resume", handleSysResume, "Resume after sys pause or a breakpoint",
+                    nullptr, 0, false);
+    registerCommand("sys", "continue", handleSysResume, "Continue from a breakpoint (same as sys resume)",
+                    nullptr, 0, false);
+    registerCommand("sys", "breakpoints", handleSysBreakpoints, "Turn breakpoints on or off, or show the state",
+                    bpArgs, 1, false);
     
 #if PAPILIO_OS_ENABLE_ALIASES
     registerCommand("", "alias", handleAlias, "Define alias: alias <name> <expansion>");
@@ -82,7 +105,7 @@ bool PapilioOSClass::begin(const char* keyword) {
 #if PAPILIO_OS_ENABLE_STARTUP_PAUSE
     // Show startup prompt with pause
     out().println("\n========================================");
-    out().println("   Papilio OS v0.1.0");
+    out().println("   Papilio OS v" PAPILIO_OS_VERSION);
     out().println("========================================");
 #if PAPILIO_OS_ENABLE_ESC_TOGGLE
     out().println("Press ESC to enter CLI (3 seconds)...");
@@ -122,27 +145,33 @@ void PapilioOSClass::handle() {
     
     while (Serial.available()) {
         char c = Serial.read();
-        
+#if PAPILIO_OS_ENABLE_MACHINE
+        if (machineFeed(c)) continue;
+#endif
+        handleNormalChar(c);
+    }
+}
+
+void PapilioOSClass::handleNormalChar(char c) {
 #if PAPILIO_OS_ENABLE_ESC_TOGGLE
-        // Check for ESC key to toggle CLI
-        if (c == 0x1B) {  // ESC key
-            _inCLIMode = !_inCLIMode;
-            if (_inCLIMode) {
-                out().println();
-                printWelcome();
-            } else {
-                out().println("\n[Exited CLI mode]");
-                out().println("Press ESC to re-enter CLI\n");
-            }
-            continue;
+    // Check for ESC key to toggle CLI
+    if (c == 0x1B) {  // ESC key
+        _inCLIMode = !_inCLIMode;
+        if (_inCLIMode) {
+            out().println();
+            printWelcome();
+        } else {
+            out().println("\n[Exited CLI mode]");
+            out().println("Press ESC to re-enter CLI\n");
         }
+        return;
+    }
 #endif
 
-        if (_inCLIMode) {
-            processCommandChar(c);
-        } else {
-            processKeywordChar(c);
-        }
+    if (_inCLIMode) {
+        processCommandChar(c);
+    } else {
+        processKeywordChar(c);
     }
 }
 
@@ -158,6 +187,20 @@ bool PapilioOSClass::registerCommand(const char* module, const char* command,
 bool PapilioOSClass::registerCommand(const char* module, const char* command,
                                       PapilioCommandHandler handler, const char* help,
                                       const PapilioArgSpec* args, uint8_t argCount, bool readOnly) {
+    return registerCommand(module, command, handler, help, args, argCount, readOnly, false);
+}
+
+bool PapilioOSClass::setHidden(const char* module, const char* command, bool hidden) {
+    PapilioCommand* cmd = findCommand(module ? module : "", command ? command : "");
+    if (!cmd) return false;
+    cmd->hidden = hidden;
+    return true;
+}
+
+bool PapilioOSClass::registerCommand(const char* module, const char* command,
+                                      PapilioCommandHandler handler, const char* help,
+                                      const PapilioArgSpec* args, uint8_t argCount, bool readOnly,
+                                      bool hidden) {
     if (!module || !command) {
         return false;
     }
@@ -172,6 +215,7 @@ bool PapilioOSClass::registerCommand(const char* module, const char* command,
             _commands[i].args = args;
             _commands[i].argCount = argCount;
             _commands[i].readOnly = readOnly;
+            _commands[i].hidden = hidden;
             return true;
         }
     }
@@ -187,6 +231,7 @@ bool PapilioOSClass::registerCommand(const char* module, const char* command,
     _commands[_commandCount].args = args;
     _commands[_commandCount].argCount = argCount;
     _commands[_commandCount].readOnly = readOnly;
+    _commands[_commandCount].hidden = hidden;
     _commandCount++;
 
     return true;
@@ -459,7 +504,7 @@ void PapilioOSClass::printWelcome() {
 #if PAPILIO_OS_ENABLE_COLORS
     out().printf("%s   Papilio OS v0.1.0%s\n", color(PAPILIO_COLOR_PROMPT), color(PAPILIO_COLOR_RESET));
 #else
-    out().println("   Papilio OS v0.1.0");
+    out().println("   Papilio OS v" PAPILIO_OS_VERSION);
 #endif
     out().println("========================================");
     out().println("Type 'help' for available commands");
@@ -1062,6 +1107,10 @@ PapilioCommand* PapilioOSClass::resolveCommand(int& argc, char** argv, char**& h
 }
 
 PapilioExecStatus PapilioOSClass::execute(const char* line, String& output, bool readOnlyOnly) {
+    return execInternal(line, output, readOnlyOnly, false);
+}
+
+PapilioExecStatus PapilioOSClass::execInternal(const char* line, String& output, bool readOnlyOnly, bool machine) {
     output = "";
     if (!line) return PAPILIO_EXEC_EMPTY;
     if (_out) return PAPILIO_EXEC_BUSY;
@@ -1083,6 +1132,7 @@ PapilioExecStatus PapilioOSClass::execute(const char* line, String& output, bool
     int handlerArgc = 0;
     PapilioCommand* cmd = resolveCommand(argc, argv, handlerArgv, handlerArgc);
     if (!cmd) return PAPILIO_EXEC_UNKNOWN;
+    if (machine && (cmd->hidden || cmd->module[0] == '\0')) return PAPILIO_EXEC_HIDDEN;
     if (readOnlyOnly && !cmd->readOnly) return PAPILIO_EXEC_NOT_READ_ONLY;
 
     int required = 0;
@@ -1093,7 +1143,9 @@ PapilioExecStatus PapilioOSClass::execute(const char* line, String& output, bool
 
     CaptureOutput capture(output);
     _out = &capture;
+    _machineExec = machine;
     cmd->handler(handlerArgc, handlerArgv);
+    _machineExec = false;
     _out = nullptr;
     return PAPILIO_EXEC_OK;
 }
@@ -1110,26 +1162,29 @@ static void jsonString(Print& to, const char* text) {
     to.print('"');
 }
 
-void PapilioOSClass::describeJson(Print& to) {
+static void commandJson(Print& to, const PapilioCommand& c) {
     static const char* const typeNames[] = {"string", "int", "flag"};
+    to.print("{\"module\":");  jsonString(to, c.module);
+    to.print(",\"command\":"); jsonString(to, c.command);
+    to.print(",\"help\":");    jsonString(to, c.help);
+    to.print(",\"readOnly\":"); to.print(c.readOnly ? "true" : "false");
+    to.print(",\"args\":[");
+    for (uint8_t a = 0; a < c.argCount; a++) {
+        if (a) to.print(',');
+        to.print("{\"name\":"); jsonString(to, c.args[a].name);
+        to.print(",\"type\":"); jsonString(to, typeNames[c.args[a].type <= PAPILIO_ARG_FLAG ? c.args[a].type : 0]);
+        to.print(",\"required\":"); to.print(c.args[a].required ? "true" : "false");
+        to.print(",\"help\":"); jsonString(to, c.args[a].help);
+        to.print('}');
+    }
+    to.print("]}");
+}
+
+void PapilioOSClass::describeJson(Print& to) {
     to.print("{\"commands\":[");
     for (int i = 0; i < _commandCount; i++) {
-        const PapilioCommand& c = _commands[i];
         if (i) to.print(',');
-        to.print("{\"module\":");  jsonString(to, c.module);
-        to.print(",\"command\":"); jsonString(to, c.command);
-        to.print(",\"help\":");    jsonString(to, c.help);
-        to.print(",\"readOnly\":"); to.print(c.readOnly ? "true" : "false");
-        to.print(",\"args\":[");
-        for (uint8_t a = 0; a < c.argCount; a++) {
-            if (a) to.print(',');
-            to.print("{\"name\":"); jsonString(to, c.args[a].name);
-            to.print(",\"type\":"); jsonString(to, typeNames[c.args[a].type <= PAPILIO_ARG_FLAG ? c.args[a].type : 0]);
-            to.print(",\"required\":"); to.print(c.args[a].required ? "true" : "false");
-            to.print(",\"help\":"); jsonString(to, c.args[a].help);
-            to.print('}');
-        }
-        to.print("]}");
+        commandJson(to, _commands[i]);
     }
     to.print("]}\n");
 }
@@ -1144,7 +1199,7 @@ bool PapilioOSClass::isTutorialActive() const {
 
 bool PapilioOSClass::startTutorial(const char* title, const PapilioTutorialStep* steps, size_t count,
                                    const char* outro) {
-    if (!_inCLIMode || _tutorial.active || !steps || count == 0) {
+    if (!_inCLIMode || _machineExec || _tutorial.active || !steps || count == 0) {
         return false;
     }
     _tutorial.title = title;
@@ -1200,6 +1255,470 @@ void PapilioOSClass::tutorialLine(const char* line) {
         tutorialPrompt();
     }
 }
+
+
+
+// ---------------------------------------------------------------------------
+// Pause and breakpoints
+// ---------------------------------------------------------------------------
+
+bool PapilioOSClass::isPaused() const { return _paused; }
+void PapilioOSClass::pause() { _paused = true; }
+void PapilioOSClass::resume() { _paused = false; }
+void PapilioOSClass::setBreakpointsEnabled(bool enabled) { _bpEnabled = enabled; }
+bool PapilioOSClass::breakpointsEnabled() const { return _bpEnabled; }
+
+bool PapilioOSClass::breakpoint(const char* name) {
+    if (!_bpEnabled || !_initialized) return false;
+    if (_out) return false;  // inside a captured call: nothing could resume it
+    _paused = true;
+    _bpName = name ? name : "";
+#if PAPILIO_OS_ENABLE_MACHINE
+    machineEvent("breakpoint", _bpName);
+#else
+    out().printf("[breakpoint %s]\n", _bpName);
+#endif
+    while (_paused) {
+        handle();
+        delay(2);
+    }
+    _bpName = nullptr;
+    return true;
+}
+
+#if PAPILIO_OS_ENABLE_MACHINE
+
+// ---------------------------------------------------------------------------
+// Machine mode: "@papilio {json}" request lines, "@papilio {json}" reply lines
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct MachineReq {
+    long id;
+    bool hasId;
+    char op[12];
+    char module[40];
+    char command[40];
+    char rest[PAPILIO_OS_MAX_CMD_LENGTH];
+    size_t restLen;
+    char line[PAPILIO_OS_MAX_CMD_LENGTH];
+    bool hasLine;
+    long from;
+    bool argsTooLong;
+};
+
+const char* mSkip(const char* p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+// Parse a JSON string that starts at the opening quote. Returns the pointer after the
+// closing quote, or nullptr (malformed, or longer than cap-1 bytes).
+const char* mString(const char* p, char* out, size_t cap) {
+    if (*p != '"') return nullptr;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        char ch = *p++;
+        if (ch == '\\') {
+            if (!*p) return nullptr;
+            char e = *p++;
+            switch (e) {
+                case 'n': ch = '\n'; break;
+                case 't': ch = '\t'; break;
+                case 'r': ch = '\r'; break;
+                case 'b': ch = '\b'; break;
+                case 'f': ch = '\f'; break;
+                case '"': case '\\': case '/': ch = e; break;
+                case 'u': {
+                    unsigned v = 0;
+                    for (int i = 0; i < 4; i++) {
+                        char hx = *p++;
+                        v <<= 4;
+                        if (hx >= '0' && hx <= '9') v |= hx - '0';
+                        else if (hx >= 'a' && hx <= 'f') v |= hx - 'a' + 10;
+                        else if (hx >= 'A' && hx <= 'F') v |= hx - 'A' + 10;
+                        else return nullptr;
+                    }
+                    if (v >= 0xD800 && v <= 0xDBFF) {  // high surrogate: a low one must follow
+                        if (p[0] != '\\' || p[1] != 'u') return nullptr;
+                        p += 2;
+                        unsigned lo = 0;
+                        for (int i = 0; i < 4; i++) {
+                            char hx = *p++;
+                            lo <<= 4;
+                            if (hx >= '0' && hx <= '9') lo |= hx - '0';
+                            else if (hx >= 'a' && hx <= 'f') lo |= hx - 'a' + 10;
+                            else if (hx >= 'A' && hx <= 'F') lo |= hx - 'A' + 10;
+                            else return nullptr;
+                        }
+                        if (lo < 0xDC00 || lo > 0xDFFF) return nullptr;
+                        v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                    } else if (v >= 0xDC00 && v <= 0xDFFF) {
+                        return nullptr;  // lone low surrogate
+                    }
+                    if (v == 0) return nullptr;  // NUL would end the string early
+                    char enc[4];
+                    int el = 0;
+                    if (v < 0x80) enc[el++] = (char)v;
+                    else if (v < 0x800) { enc[el++] = (char)(0xC0 | (v >> 6)); enc[el++] = (char)(0x80 | (v & 0x3F)); }
+                    else if (v < 0x10000) { enc[el++] = (char)(0xE0 | (v >> 12)); enc[el++] = (char)(0x80 | ((v >> 6) & 0x3F)); enc[el++] = (char)(0x80 | (v & 0x3F)); }
+                    else { enc[el++] = (char)(0xF0 | (v >> 18)); enc[el++] = (char)(0x80 | ((v >> 12) & 0x3F)); enc[el++] = (char)(0x80 | ((v >> 6) & 0x3F)); enc[el++] = (char)(0x80 | (v & 0x3F)); }
+                    if (n + el + 1 > cap) return nullptr;
+                    for (int i = 0; i < el; i++) out[n++] = enc[i];
+                    continue;
+                }
+                default: return nullptr;
+            }
+        }
+        if (n + 1 >= cap) return nullptr;
+        out[n++] = ch;
+    }
+    if (*p != '"') return nullptr;
+    out[n] = '\0';
+    return p + 1;
+}
+
+// A number, true, false or null: read up to the next delimiter
+const char* mLiteral(const char* p, char* out, size_t cap) {
+    size_t n = 0;
+    while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        if (n + 1 >= cap) return nullptr;
+        out[n++] = *p++;
+    }
+    if (n == 0) return nullptr;
+    out[n] = '\0';
+    // only JSON literals: true, false, null or a number
+    if (strcmp(out, "true") && strcmp(out, "false") && strcmp(out, "null")) {
+        bool digits = false;
+        for (size_t i = 0; out[i]; i++) {
+            char d = out[i];
+            if (d >= '0' && d <= '9') digits = true;
+            else if (d != '.' && d != 'e' && d != 'E' && d != '+' && d != '-') return nullptr;
+        }
+        if (!digits) return nullptr;
+    }
+    return p;
+}
+
+bool mAppendArg(MachineReq& r, const char* val) {
+    if (!*val) return false;
+    for (const char* q = val; *q; q++) {
+        if ((uint8_t)*q <= ' ') return false;  // arguments cannot contain spaces or control characters
+    }
+    size_t len = strlen(val);
+    if (r.restLen + 1 + len >= sizeof(r.rest)) { r.argsTooLong = true; return true; }
+    r.rest[r.restLen++] = ' ';
+    memcpy(r.rest + r.restLen, val, len);
+    r.restLen += len;
+    r.rest[r.restLen] = '\0';
+    return true;
+}
+
+bool mParse(const char* json, MachineReq& r) {
+    memset(&r, 0, sizeof(r));
+    const char* p = mSkip(json);
+    if (*p != '{') return false;
+    p++;
+    bool comma = false;
+    for (;;) {
+        p = mSkip(p);
+        if (*p == '}') { if (comma) return false; break; }
+        comma = false;
+        char key[24];
+        p = mString(p, key, sizeof(key));
+        if (!p) return false;
+        p = mSkip(p);
+        if (*p != ':') return false;
+        p = mSkip(p + 1);
+        if (*p == '"') {
+            char val[PAPILIO_OS_MAX_CMD_LENGTH];
+            p = mString(p, val, sizeof(val));
+            if (!p) return false;
+            if (!strcmp(key, "op")) { if (strlen(val) >= sizeof(r.op)) return false; strcpy(r.op, val); }
+            else if (!strcmp(key, "module")) { if (strlen(val) >= sizeof(r.module)) return false; strcpy(r.module, val); }
+            else if (!strcmp(key, "command")) { if (strlen(val) >= sizeof(r.command)) return false; strcpy(r.command, val); }
+            else if (!strcmp(key, "line")) { strcpy(r.line, val); r.hasLine = true; }
+            else if (!strcmp(key, "id") || !strcmp(key, "from") || !strcmp(key, "args")) return false;  // wrong type
+        } else if (*p == '[') {
+            if (!strcmp(key, "op") || !strcmp(key, "module") || !strcmp(key, "command") || !strcmp(key, "line") ||
+                !strcmp(key, "id") || !strcmp(key, "from")) return false;  // wrong type
+            p++;
+            bool acomma = false;
+            for (;;) {
+                p = mSkip(p);
+                if (*p == ']') { if (acomma) return false; p++; break; }
+                acomma = false;
+                char val[48];
+                p = (*p == '"') ? mString(p, val, sizeof(val)) : mLiteral(p, val, sizeof(val));
+                if (!p) return false;
+                if (!strcmp(key, "args") && !mAppendArg(r, val)) return false;
+                p = mSkip(p);
+                if (*p == ',') { p++; acomma = true; }
+                else if (*p != ']') return false;
+            }
+        } else if (*p == '{') {
+            return false;
+        } else {
+            if (!strcmp(key, "op") || !strcmp(key, "module") || !strcmp(key, "command") || !strcmp(key, "line") ||
+                !strcmp(key, "args")) return false;  // wrong type
+            char tok[24];
+            p = mLiteral(p, tok, sizeof(tok));
+            if (!p) return false;
+            if (!strcmp(key, "id")) {
+                char* end = nullptr;
+                r.id = strtol(tok, &end, 10);
+                if (*end) return false;
+                r.hasId = true;
+            } else if (!strcmp(key, "from")) {
+                char* end = nullptr;
+                r.from = strtol(tok, &end, 10);
+                if (*end || r.from < 0) return false;
+            }
+        }
+        p = mSkip(p);
+        if (*p == ',') { p++; comma = true; }
+        else if (*p != '}') return false;
+    }
+    p = mSkip(p + 1);
+    return *p == '\0';  // nothing may follow the closing brace
+}
+
+// Append text to a JSON string: quotes, backslashes and control characters escaped
+void mEscape(String& to, const char* text, size_t len) {
+    to += '"';
+    for (size_t i = 0; i < len; i++) {
+        char ch = text[i];
+        if (ch == '"') to += "\\\"";
+        else if (ch == '\\') to += "\\\\";
+        else if (ch == '\n') to += "\\n";
+        else if (ch == '\r') to += "\\r";
+        else if (ch == '\t') to += "\\t";
+        else if ((uint8_t)ch < 32) {
+            char b[8];
+            snprintf(b, sizeof(b), "\\u%04x", (unsigned)(uint8_t)ch);
+            to += b;
+        } else to += ch;
+    }
+    to += '"';
+}
+
+const char* mStatusName(PapilioExecStatus s) {
+    switch (s) {
+        case PAPILIO_EXEC_OK: return "ok";
+        case PAPILIO_EXEC_EMPTY: return "empty";
+        case PAPILIO_EXEC_UNKNOWN: return "unknown";
+        case PAPILIO_EXEC_NOT_READ_ONLY: return "not_read_only";
+        case PAPILIO_EXEC_BAD_ARGS: return "bad_args";
+        case PAPILIO_EXEC_BUSY: return "busy";
+        case PAPILIO_EXEC_HIDDEN: return "hidden";
+    }
+    return "unknown";
+}
+
+bool gMachineCli = false;  // CLI open: a prompt may be on the current line
+
+void mSend(const String& body) {
+    String s;
+    s.reserve(body.length() + 12);
+    if (gMachineCli) s += '\n';
+    s += "@papilio ";
+    s += body;
+    s += '\n';
+    Serial.print(s);
+}
+
+void mFail(const MachineReq* r, const char* status) {
+    String b = "{\"id\":";
+    b += (r && r->hasId) ? String(r->id) : String(0);
+    b += ",\"ok\":false,\"status\":\"";
+    b += status;
+    b += "\"}";
+    mSend(b);
+}
+
+}  // namespace
+
+bool PapilioOSClass::machineFeed(char c) {
+    static const char kPrefix[] = "@papilio ";
+    gMachineCli = _inCLIMode;
+    if (_mActive) {
+        if (c == '\n') {
+            _mBuf[_mLen] = '\0';
+            bool overflow = _mOverflow;
+            _mActive = false;
+            _mAtLineStart = true;
+            _mLen = 0;
+            _mOverflow = false;
+            if (overflow) mFail(nullptr, "too_long");
+            else machineLine(_mBuf);
+        } else if (c != '\r') {
+            if (_mLen < PAPILIO_OS_MACHINE_LINE - 1) _mBuf[_mLen++] = c;
+            else _mOverflow = true;
+        }
+        return true;
+    }
+    if (_mMatch > 0) {
+        if (c == kPrefix[_mMatch]) {
+            _mMatch++;
+            if (kPrefix[_mMatch] == '\0') {
+                _mMatch = 0;
+                _mActive = true;
+                _mLen = 0;
+                _mOverflow = false;
+            }
+            return true;
+        }
+        // Not a machine line after all: hand the held characters to the normal path
+        int held = _mMatch;
+        _mMatch = 0;
+        _mAtLineStart = false;
+        for (int i = 0; i < held; i++) handleNormalChar(kPrefix[i]);
+        _mAtLineStart = (c == '\n' || c == '\r');
+        return false;
+    }
+    if (_mAtLineStart && c == '@' && !(_inCLIMode && _cmdIndex > 0)) {
+        _mMatch = 1;
+        return true;
+    }
+    if (c != 0x1B) _mAtLineStart = (c == '\n' || c == '\r');  // ESC toggles the CLI; it is not line content
+    return false;
+}
+
+void PapilioOSClass::machineEvent(const char* event, const char* name) {
+    gMachineCli = _inCLIMode;
+    String b = "{\"event\":";
+    mEscape(b, event, strlen(event));
+    b += ",\"name\":";
+    mEscape(b, name ? name : "", strlen(name ? name : ""));
+    b += '}';
+    mSend(b);
+}
+
+void PapilioOSClass::machineLine(const char* json) {
+    MachineReq r;
+    if (!mParse(json, r) || !r.hasId) { mFail(r.hasId ? &r : nullptr, "bad_request"); return; }
+
+    if (!strcmp(r.op, "hello")) {
+        String b = "{\"id\":" + String(r.id) + ",\"ok\":true,\"protocol\":" + String(PAPILIO_OS_PROTOCOL);
+        b += ",\"os\":\"" PAPILIO_OS_VERSION "\",\"build\":\"" __DATE__ " " __TIME__ "\"";
+#ifdef PAPILIO_OS_MACHINE_READONLY
+        b += ",\"readOnly\":true";
+#else
+        b += ",\"readOnly\":false";
+#endif
+        b += ",\"commands\":" + String(_commandCount);
+        b += String(",\"paused\":") + (_paused ? "true" : "false");
+        b += String(",\"breakpoints\":") + (_bpEnabled ? "true" : "false");
+        b += ",\"uptimeMs\":" + String((unsigned long)millis()) + "}";
+        mSend(b);
+        return;
+    }
+
+    if (!strcmp(r.op, "list")) {
+        String b = "{\"id\":" + String(r.id) + ",\"ok\":true,\"commands\":[";
+        int i = (int)r.from;
+        int emitted = 0;
+        for (; i < _commandCount; i++) {
+            const PapilioCommand& cmd = _commands[i];
+            if (cmd.hidden || cmd.module[0] == '\0') continue;
+            String entry;
+            CaptureOutput cap(entry);
+            commandJson(cap, cmd);
+            if (emitted > 0 && b.length() + entry.length() > 400) break;
+            if (emitted++) b += ',';
+            b += entry;
+        }
+        b += ']';
+        // next = index of the next visible command, if any
+        for (; i < _commandCount; i++) {
+            if (!_commands[i].hidden && _commands[i].module[0] != '\0') { b += ",\"next\":" + String(i); break; }
+        }
+        b += '}';
+        mSend(b);
+        return;
+    }
+
+    if (!strcmp(r.op, "call")) {
+        char line[PAPILIO_OS_MAX_CMD_LENGTH];
+        if (r.hasLine) {
+            strcpy(line, r.line);
+        } else {
+            if (r.command[0] == '\0') { mFail(&r, "bad_request"); return; }
+            size_t need = strlen(r.module) + 1 + strlen(r.command) + r.restLen + 1;
+            if (r.argsTooLong || need > sizeof(line)) { mFail(&r, "too_long"); return; }
+            line[0] = '\0';
+            if (r.module[0]) { strcat(line, r.module); strcat(line, " "); }
+            strcat(line, r.command);
+            strcat(line, r.rest);
+        }
+        String output;
+#ifdef PAPILIO_OS_MACHINE_READONLY
+        PapilioExecStatus st = execInternal(line, output, true, true);
+#else
+        PapilioExecStatus st = execInternal(line, output, false, true);
+#endif
+        bool truncated = output.length() > 1200;
+        size_t len = truncated ? 1200 : output.length();
+        while (truncated && len > 0 && (((uint8_t)output[len]) & 0xC0) == 0x80) len--;  // keep UTF-8 whole
+        String b = "{\"id\":" + String(r.id) + (st == PAPILIO_EXEC_OK ? ",\"ok\":true" : ",\"ok\":false");
+        b += String(",\"status\":\"") + mStatusName(st) + "\",\"output\":";
+        mEscape(b, output.c_str(), len);
+        if (truncated) b += ",\"truncated\":true";
+        b += '}';
+        mSend(b);
+        return;
+    }
+
+    mFail(&r, "bad_request");
+}
+
+#endif  // PAPILIO_OS_ENABLE_MACHINE
+
+void PapilioOSClass::handleSysInfo(int, char**) {
+    Print& o = PapilioOS.out();
+    o.println("Papilio OS " PAPILIO_OS_VERSION " (machine protocol " "1" ")");
+    o.println("Build: " __DATE__ " " __TIME__);
+#ifdef ESP32
+    o.printf("Chip: %s, %u MHz, free heap %u\n", ESP.getChipModel(), (unsigned)ESP.getCpuFreqMHz(), (unsigned)ESP.getFreeHeap());
+#endif
+    const char* seen[24];
+    int counts[24];
+    int n = 0;
+    for (int i = 0; i < _commandCount; i++) {
+        const char* m = _commands[i].module;
+        if (!m[0]) continue;
+        int k = 0;
+        while (k < n && strcmp(seen[k], m)) k++;
+        if (k == n && n < 24) { seen[n] = m; counts[n] = 0; n++; }
+        if (k < n) counts[k]++;
+    }
+    o.print("Modules:");
+    for (int k = 0; k < n; k++) o.printf(" %s(%d)", seen[k], counts[k]);
+    o.println();
+    o.printf("Paused: %s, breakpoints: %s\n", PapilioOS.isPaused() ? "yes" : "no", PapilioOS.breakpointsEnabled() ? "on" : "off");
+}
+
+void PapilioOSClass::handleSysPause(int, char**) {
+    PapilioOS.pause();
+    PapilioOS.out().println("Paused");
+}
+
+void PapilioOSClass::handleSysResume(int, char**) {
+    PapilioOS.resume();
+    PapilioOS.out().println("Resumed");
+}
+
+void PapilioOSClass::handleSysBreakpoints(int argc, char** argv) {
+    if (argc >= 2) {
+        if (!strcasecmp(argv[1], "on") || !strcmp(argv[1], "1")) PapilioOS.setBreakpointsEnabled(true);
+        else if (!strcasecmp(argv[1], "off") || !strcmp(argv[1], "0")) PapilioOS.setBreakpointsEnabled(false);
+        else { PapilioOS.out().println("Usage: sys breakpoints [on|off]"); return; }
+    }
+    PapilioOS.out().printf("Breakpoints: %s\n", PapilioOS.breakpointsEnabled() ? "on" : "off");
+}
+
 
 #else // ENABLE_PAPILIO_OS not defined
 

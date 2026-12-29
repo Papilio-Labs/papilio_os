@@ -390,3 +390,18 @@ Libraries with OS support:
 ## License
 
 MIT License - See LICENSE file for details.
+
+## Machine mode (AI control)
+
+Papilio OS also speaks a framed JSON protocol on the same serial port, so a program (for example the Papilio Loader MCP server) can list and call commands without parsing human output. People can keep using the CLI.
+
+- A request is one line starting with `@papilio ` followed by one JSON object with a numeric `id` and an `op`. Every reply is one line starting with `@papilio ` and carrying the same `id`. Any other line is ordinary output and is ignored by the protocol. A request line is at most 512 bytes.
+- `{"id":1,"op":"hello"}` returns `protocol`, `os` (version), `build`, `readOnly`, `commands`, `paused`, `breakpoints`, `uptimeMs`. The protocol version is `PAPILIO_OS_PROTOCOL` (1).
+- `{"id":2,"op":"list"}` returns the visible commands (module, command, help, readOnly, args). A long list is split: when a reply has `"next":N`, ask again with `{"op":"list","from":N}`.
+- `{"id":3,"op":"call","module":"demo","command":"count","args":["2"]}` runs the command and returns `ok`, `status` and the printed `output` (at most 1200 bytes, then `"truncated":true`). `"line":"demo count 2"` works instead of module, command and args. Arguments cannot contain spaces.
+- `status` is one of `ok`, `empty`, `unknown`, `bad_args`, `not_read_only`, `hidden`, `busy`, `too_long`, `bad_request`.
+- Hidden commands (register with `hidden = true`, or `setHidden()`) and the built-in CLI commands are not listed and cannot be called. Mark interactive tutorials hidden.
+- Build with `-DPAPILIO_OS_MACHINE_READONLY` to make a firmware refuse calls to commands not registered as read-only.
+- Events are lines like `@papilio {"event":"breakpoint","name":"loop"}`.
+
+Pause and breakpoints are cooperative: `sys pause` sets a flag that the sketch checks with `PapilioOS.isPaused()`; after `sys breakpoints on`, `PapilioOS.breakpoint("name")` stops the sketch, sends the event, and waits (still calling `handle()`) until `sys continue`. A sketch that never calls `handle()` cannot be paused or controlled.
