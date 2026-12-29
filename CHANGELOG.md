@@ -2,6 +2,20 @@
 
 All notable changes to the Papilio OS CLI framework will be documented in this file.
 
+## [0.4.0] - unreleased
+
+### Added
+- Machine mode: framed JSON on the serial port for AI control. A request is one line `@papilio {"id":1,"op":"call",...}`; the reply is one line `@papilio {"id":1,"ok":true,...}`. Ops: `hello`, `list`, `call`. Works whether or not the CLI is open (`PAPILIO_OS_ENABLE_MACHINE`, default on)
+- `registerCommand(..., readOnly, hidden)` and `setHidden()`: hidden commands (interactive tutorials) are not listed or run in machine mode; the built-in commands (module "") are always hidden there
+- `PAPILIO_OS_MACHINE_READONLY` build flag: machine calls to commands not marked read-only are refused
+- `sys info`, `sys pause`, `sys resume`, `sys continue`, `sys breakpoints [on|off]`; `PapilioOS.isPaused()`, `pause()`, `resume()` and `PapilioOS.breakpoint("name")` (cooperative; the sketch keeps calling `handle()`)
+- `PapilioExecStatus` value `PAPILIO_EXEC_HIDDEN`; `PAPILIO_OS_VERSION`, `PAPILIO_OS_PROTOCOL`
+- `examples/MachineMode`, `tests/hw/machine_test.py` (hardware test from the PC)
+
+### Changed
+- `startTutorial()` refuses to start from a machine-mode call
+- 0.3.x plugins work unchanged (new overloads only)
+
 ## [0.3.0] - unreleased
 
 ### Added

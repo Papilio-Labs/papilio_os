@@ -3,6 +3,9 @@
 
 #include <Arduino.h>
 
+#define PAPILIO_OS_VERSION "0.4.0"
+#define PAPILIO_OS_PROTOCOL 1   ///< machine-mode protocol version (see README)
+
 // Only compile full implementation when enabled
 #ifdef ENABLE_PAPILIO_OS
 
@@ -17,6 +20,16 @@
 #endif
 
 // Maximum number of arguments per command
+// Machine mode: framed JSON lines starting with "@papilio " (for AI control)
+#ifndef PAPILIO_OS_ENABLE_MACHINE
+#define PAPILIO_OS_ENABLE_MACHINE 1
+#endif
+
+// Longest machine request line, in bytes
+#ifndef PAPILIO_OS_MACHINE_LINE
+#define PAPILIO_OS_MACHINE_LINE 512
+#endif
+
 #ifndef PAPILIO_OS_MAX_ARGS
 #define PAPILIO_OS_MAX_ARGS 16
 #endif
@@ -145,6 +158,7 @@ struct PapilioCommand {
     const PapilioArgSpec* args; ///< Optional argument specs (may be nullptr)
     uint8_t argCount;        ///< Number of entries in args
     bool readOnly;           ///< true = command never changes hardware or state
+    bool hidden;             ///< true = not offered to machine clients (interactive commands, tutorials)
 };
 
 /// One step of a non-blocking tutorial (see PapilioOSClass::startTutorial)
@@ -160,7 +174,8 @@ enum PapilioExecStatus : uint8_t {
     PAPILIO_EXEC_UNKNOWN,        ///< no such command
     PAPILIO_EXEC_NOT_READ_ONLY,  ///< readOnlyOnly was set and the command is not marked read-only
     PAPILIO_EXEC_BAD_ARGS,       ///< fewer arguments than the spec requires
-    PAPILIO_EXEC_BUSY            ///< another execute() is already capturing output
+    PAPILIO_EXEC_BUSY,           ///< another execute() is already capturing output
+    PAPILIO_EXEC_HIDDEN          ///< machine mode only: the command is hidden from machine clients
 };
 
 #if PAPILIO_OS_ENABLE_ALIASES
@@ -267,6 +282,35 @@ public:
     bool registerCommand(const char* module, const char* command,
                         PapilioCommandHandler handler, const char* help,
                         const PapilioArgSpec* args, uint8_t argCount, bool readOnly);
+
+    /**
+     * @brief Register a command with argument specs, a read-only flag and a hidden flag
+     *
+     * Hidden commands (interactive tutorials, anything for people only) are not listed
+     * or run in machine mode. The built-in commands (module "") are always hidden there.
+     */
+    bool registerCommand(const char* module, const char* command,
+                        PapilioCommandHandler handler, const char* help,
+                        const PapilioArgSpec* args, uint8_t argCount, bool readOnly, bool hidden);
+
+    /// Mark an already registered command hidden (or visible again) for machine clients
+    bool setHidden(const char* module, const char* command, bool hidden = true);
+
+    /**
+     * @brief Pause and breakpoints (cooperative: the sketch must call handle() and check these)
+     *
+     * sys pause / sys resume (machine mode or CLI) set and clear the paused flag. A sketch
+     * can skip its work while isPaused(). breakpoint("name") does nothing unless
+     * breakpoints are on (sys breakpoints on); then it pauses, reports the name and waits,
+     * calling handle(), until sys continue / sys resume.
+     */
+    bool isPaused() const;
+    void pause();
+    void resume();
+    void setBreakpointsEnabled(bool enabled);
+    bool breakpointsEnabled() const;
+    /// @return true if the sketch stopped here and was then continued
+    bool breakpoint(const char* name);
 
     /**
      * @brief Run a command line and capture what it prints (for AI control)
@@ -426,6 +470,31 @@ private:
     void tutorialPrompt();
     void tutorialLine(const char* line);
     PapilioCommand* resolveCommand(int& argc, char** argv, char**& handlerArgv, int& handlerArgc);
+    PapilioExecStatus execInternal(const char* line, String& output, bool readOnlyOnly, bool machine);
+
+    // Pause and breakpoints
+    bool _paused;
+    bool _bpEnabled;
+    const char* _bpName;
+    bool _machineExec;     // true while a machine-mode call runs
+
+#if PAPILIO_OS_ENABLE_MACHINE
+    // Machine mode: "@papilio {json}" lines
+    char _mBuf[PAPILIO_OS_MACHINE_LINE];
+    int _mLen;
+    int _mMatch;           // characters of the prefix matched so far
+    bool _mActive;         // collecting a machine line
+    bool _mOverflow;
+    bool _mAtLineStart;
+    bool machineFeed(char c);
+    void machineLine(const char* json);
+    void machineEvent(const char* event, const char* name);
+    static void handleSysInfo(int argc, char** argv);
+    static void handleSysPause(int argc, char** argv);
+    static void handleSysResume(int argc, char** argv);
+    static void handleSysBreakpoints(int argc, char** argv);
+#endif
+    void handleNormalChar(char c);
 
 #if PAPILIO_OS_ENABLE_HISTORY
     // Command history
@@ -526,11 +595,20 @@ public:
     inline bool isInCLIMode() const { return false; }
     inline bool registerCommand(const char*, const char*, void(*)(int, char**), const char*,
                                 const void*, uint8_t, bool) { return false; }
+    inline bool registerCommand(const char*, const char*, void(*)(int, char**), const char*,
+                                const void*, uint8_t, bool, bool) { return false; }
+    inline bool setHidden(const char*, const char*, bool = true) { return false; }
     inline static Print& out() { return Serial; }
     inline bool registerCommand(const char*, const char*, void(*)(int, char**), const char* = nullptr) { return false; }
     inline void printIfNotCLI(const char* text) { Serial.print(text); }
     inline void exitCLI() {}
     inline int getCommandCount() const { return 0; }
+    inline bool isPaused() const { return false; }
+    inline void pause() {}
+    inline void resume() {}
+    inline void setBreakpointsEnabled(bool) {}
+    inline bool breakpointsEnabled() const { return false; }
+    inline bool breakpoint(const char*) { return false; }
 };
 
 extern PapilioOSClass PapilioOS;
